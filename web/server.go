@@ -89,20 +89,187 @@ func New(client, embedder *llm.Client, retriever *rag.Retriever, opts Options) (
 func (s *Server) Routes() http.Handler {
 	r := chi.NewRouter() // Create a new route handler to be used by the server
 	r.Use(middleware.Recoverer)
-	r.Get("/chat", s.handleChatPage)               // add route "/chat" to the server and the corresponding route handler function
-	r.Post("/api/chat/stream", s.handleChatStream) // add route to get back response to user query with history from the LLM model
-	// following the Server-Sent-Events (SSE) protocol to stream the tokens as chunks over the long-lived HTTP web server connection.
-	// The server responds with Content-Type: text/event-stream over standard HTTP. Messages are UTF-8 text blocks separated by two
-	// newlines ("\n\n"). Common fields include data, event, id, and retry. Browsers use the native JavaScript EventSource
-	// interface to connect and listen for incoming messages. If the connection drops, EventSource automatically reconnects and
-	// can pass the last received event id. However, EventSource only supports GET requests. Since we use POST requests in our case,
-	// we implement a custome version of the Protocol using the fetch() API in Javascript.
-	r.Post("/api/upload", s.handleUpload) // add route to handle post requests fired by detected file uploads in the Web UI
-	if s.imagesDir != "" {
-		r.Post("/api/upload/image", s.handleUploadImage) // add route to handle image upload post requests
-		fs := http.FileServer(http.Dir(s.imagesDir))
+	r.Get("/chat", s.handleChatPage)               // add route "/chat" to the server and the corresponding route handler function to display the web chat page
+	r.Group(fucn(r chi.Route) {
+		r.Use(InjectionDefense)
+		r.Post("/api/chat/stream", s.handleChatStream) // add route to get back response to user query with history from the LLM model
+		// following the Server-Sent-Events (SSE) protocol to stream the tokens as chunks over the long-lived HTTP web server connection.
+		// The server responds with Content-Type: text/event-stream over standard HTTP. Messages are UTF-8 text blocks separated by two
+		// newlines ("\n\n"). Common fields include data, event, id, and retry. Browsers use the native JavaScript EventSource
+		// interface to connect and listen for incoming messages. If the connection drops, EventSource automatically reconnects and
+		// can pass the last received event id. However, EventSource only supports GET requests. Since we use POST requests in our case,
+		// we implement a custome version of the Protocol using the fetch() API in Javascript.
+		r.Post("/api/upload", s.handleUpload) // add route to handle post requests fired by detected file uploads in the Web UI
+		if s.imagesDir != "" {
+			r.Post("/api/upload/image", s.handleUploadImage) // add route to handle image upload post requests
+			// We also want to have a file system that can be used as a means of displaying the image using its local path. Here,
+			// we use http.FileServer to create a file system handler, that serves files in a path of the local machine that this
+			// web server is hosted in, using the given local path - provided using http.Dir(), as root path of a newly created
+			// virtual file system that the handler uses for serving http requests.
+			fs := http.FileServer(http.Dir(s.imagesDir))
+			r.Handle("/images/*", http.StripPrefix("/images", fs))
+		}
+	})
+	
+	// If we have a vision model configured, add the route to handle auto-captioning of images added to the vector store
+	if s.client.HasVision() {
+		r.Post("/api/caption", s.handleCaption)
 	}
 	return r
+}
+
+type captionResponse struct {
+	Description string `json:"description"`
+}
+
+func (s *Server) handleCaption(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes) // truncate very large size images to prevent the server going down
+	// due to heavy load
+	if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
+		http.Error(w, "upload too large or malformed: "+err.Error(), http.StatusBadRequest)
+		return // exit without returning anything
+	}
+
+	file, header, err := r.FormFile("image")
+	if err != nil {
+		http.Error(w, "missing 'image' field", http.StatusBadRequest)
+		return // exit without returning anything
+	}
+	defer file.Close() // release resource after use
+
+	if !ingest.IsImage(filepath.Base(header.Filename)) {
+		http.Error(w, "unsupported image format", http.StatusUnsupportedMediaType)
+		return // exit without returning anything
+	}
+
+	content, err := io.ReadAll(file)
+	if err != nil {
+		http.Error(w, "read upload: "+err.Error(), http.StatusBadRequest)
+		return // exit without returning anything
+	}
+
+	mime := header.Header.Get("Content-Type")
+	desc, err := s.client.DescribeImage(r.Context(), mime, content)
+	if err != nil {
+		log.Printf("[web] caption failed for %q: %v", header.Filename, err)
+		http.Error(w, "caption failed", http.StatusBadGateway)
+		return // exit without returning anything
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(captionResponse{
+		Description: strings.TrimSpace(desc),
+	})
+}
+
+type uploadImageResponse struct {
+	Source      string `json:"source"`
+	ImagePath   string `json:"image_path"`
+	Description string `json:"description"`
+	Bytes       int    `json:"bytes"`
+	Chunks      int    `json:"chunks"`
+}
+
+func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		http.Error(w, "ingest is not configured (no vector store)", http.StatusServiceUnavailable)
+		return // exit without returning anything
+	}
+
+	if s.imagesDir == "" {
+		http.Error(w, "image upload not configured", http.StatusServiceUnavailable)
+		return // exit without returning anything
+	}
+
+	// Good practice to restrict the content of the request to a set size, discarding any request
+	// containing large data that can bring down the server as these routes expect small size JSON request data
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+
+	// Read upto maxUploadBytes of the content from request body into memory and store the rest of the request
+	// content in r into a tempory file on disk for later reading.
+	if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
+		http.Error(w, "upload too large or malformed: "+err.Error(), http.StatusBadRequest)
+		return // exit without returning anything
+	}
+
+	// Get the user's description for the image from the Form data that is sent in the request. This description will
+	// be embedded into a vector and used to figure out which image to return in image querying use case of the
+	// RAG pipeline.
+	description := strings.TrimSpace(r.FormValue("description"))
+	if description == "" {
+		http.Error(w, "description is required: ", http.StatusBadRequest)
+		return // exit without returning anything
+	}
+
+	file, header, err := r.FormFile("image")
+	if err != nil {
+		http.Error(w, "missing 'image' field", http.StatusBadRequest)
+		return // exit without returning anything
+	}
+	defer file.Close() // ensure resources are released after use
+
+	original := filepath.Base(header.Filename) // get the name of the image file from the image path
+	if !ingest.IsImage(original) {
+		http.Error(w, "unsupported image format (allowed): .png, .jpg, .jpeg, .webp, .gif", http.StatusUnsupportedMediaType)
+		return // exit without returning anything
+	}
+
+	content, err := io.ReadAll(file)
+	if err != nil {
+		http.Error(w, "read upload: "+err.Error(), http.StatusBadRequest)
+		return // exit without return anything
+	}
+
+	saved := fmt.Sprintf("%d-%s", time.Now().UnixNano(), safeFileName(original))
+
+	if err := os.Mkdir(s.imagesDir, 0o755); err != nil {
+		http.Error(w, "mkdir images dir: "+err.Error(), http.StatusInternalServerError)
+		return // can't save the image if its configured directory is not available
+	}
+
+	dest := filepath.Join(s.imagesDir, saved)
+	if err := os.WriteFile(dest, content, 0o644); err != nil {
+		http.Error(w, "write image: "+err.Error(), http.StatusInternalServerError)
+		return // exit without returning anything
+	}
+
+	chunks, err := ingest.ProcessImage(r.Context(), saved, description, ingest.Options{}, s.embedder, s.store)
+	if err != nil {
+		_ = os.Remove(dest)
+		log.Printf("[web] image ingest failed for %q: %v", saved, err)
+		http.Error(w, "ingest failed: "+err.Error(), http.StatusInternalServerError)
+		return // exit without returning anything
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(uploadImageResponse{
+		Source:      saved,
+		ImagePath:   ingest.ImagePathPrefix + saved,
+		Description: description,
+		Bytes:       len(content),
+		Chunks:      chunks,
+	})
+}
+
+// Function to replace special characters in the file name to underscores
+func safeFileName(name string) string {
+	var sb strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z',
+			r >= 'A' && r <= 'Z',
+			r >= '0' && r <= '9',
+			r == '.', r == '-', r == '_':
+			sb.WriteRune(r)
+		default:
+			sb.WriteRune('_')
+		}
+	}
+	out := sb.String()
+	if out == "" || out == "." || out == ".." {
+		return "image"
+	}
+	return out
 }
 
 // Type declaration to hold chat messages as a JSON serializable instance
@@ -123,6 +290,8 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	// by uploading massive amounts of data into such routes that expect small json for a single incoming request.
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 
+	// Read upto maxUploadBytes of the content from request body into memory and store the rest of the request
+	// content in r into a tempory file on disk for later reading.
 	if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
 		http.Error(w, "upload too large or malformed: "+err.Error(), http.StatusBadRequest)
 		return // just exit without returning anything
@@ -276,8 +445,10 @@ func withInlineContext(history []llm.Message, ctxText string) []llm.Message {
 func (s *Server) handleChatPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf8")
 	if err := s.tpl.ExecuteTemplate(w, "chat.gohtml", map[string]any{
-		"Title": s.title,
-		// "CaptionEnabled": s.client.HasVision(),
+		"Title":          s.title,
+		"CaptionEnabled": s.client.HasVision(), // This boolean flag will display an auto-caption button when uploading images
+		// in the chat web app. That button can be clicked to auto-generate description to an upload image file before adding it
+		// into the embedding vector store.
 	}); err != nil {
 		log.Printf("[web] template error: %v", err)
 	}

@@ -47,4 +47,4 @@ The application also spawns an interactive Web App that can be accessed using th
 
 The Web App allows you to:
 * Upload text files with contextual information that can be addded to the RAG knowledgebase
-* Upload image files
+* Upload image files - provide own description or use a vision model to auto-caption the image
