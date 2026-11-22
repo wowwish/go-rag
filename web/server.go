@@ -102,14 +102,15 @@ func (s *Server) Routes() http.Handler {
 		r.Post("/api/upload", s.handleUpload) // add route to handle post requests fired by detected file uploads in the Web UI
 		if s.imagesDir != "" {
 			r.Post("/api/upload/image", s.handleUploadImage) // add route to handle image upload post requests
-			// We also want to have a file system that can be used as a means of displaying the image using its local path. Here,
-			// we use http.FileServer to create a file system handler, that serves files in a path of the local machine that this
-			// web server is hosted in, using the given local path - provided using http.Dir(), as root path of a newly created
-			// virtual file system that the handler uses for serving http requests.
-			fs := http.FileServer(http.Dir(s.imagesDir))
-			r.Handle("/images/*", http.StripPrefix("/images", fs))
 		}
 	})
+
+	// We also want to have a file system that can be used as a means of displaying the image using its local path. Here,
+	// we use http.FileServer to create a file system handler, that serves files in a path of the local machine that this
+	// web server is hosted in, using the given local path - provided using http.Dir(), as root path of a newly created
+	// virtual file system that the handler uses for serving http requests.
+	fs := http.FileServer(http.Dir(s.imagesDir))
+	r.Handle("/images/*", http.StripPrefix("/images", fs))
 
 	// If we have a vision model configured, add the route to handle auto-captioning of images added to the vector store
 	if s.client.HasVision() {
