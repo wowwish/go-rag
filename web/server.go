@@ -90,6 +90,8 @@ func (s *Server) Routes() http.Handler {
 	r := chi.NewRouter() // Create a new route handler to be used by the server
 	r.Use(middleware.Recoverer)
 	r.Get("/chat", s.handleChatPage) // add route "/chat" to the server and the corresponding route handler function to display the web chat page
+	// Group all the routes that need the prompt-injection detection middleware and use the InjectionDefense middleware
+	// over the routes.
 	r.Group(func(r chi.Router) {
 		r.Use(InjectionDefense)
 		r.Post("/api/chat/stream", s.handleChatStream) // add route to get back response to user query with history from the LLM model
